@@ -36,12 +36,12 @@ def _linea(ops):
     return f"{n} op · {100 * aciertos / n:.0f}% aciertos · media {sum(o['r'] for o in ops) / n:+.2f} R"
 
 
-def resumen(ops, monedas, dias, tf, comision_pct):
+def resumen(ops, monedas, dias, tf, comision_pct, vuelta_min=1.0, antes=()):
     if not ops:
         return "📊 Prueba histórica: no hubo operaciones cerradas."
     texto = [f"📊 <b>Prueba histórica del 2º toque</b> · {tf}",
              f"{monedas} monedas · ~{dias:.0f} días · comisión {comision_pct}% por lado", "",
-             f"Total: {_linea(ops)}"]
+             f"Total (vuelta {vuelta_min:.0%}): {_linea(ops)}"]
     ganan = [o["r"] for o in ops if o["r"] > 0]
     pierden = [-o["r"] for o in ops if o["r"] <= 0]
     if ganan and pierden:
@@ -55,6 +55,8 @@ def resumen(ops, monedas, dias, tf, comision_pct):
         sub = [o for o in ops if o["calidad"] == n]
         if sub:
             texto.append(f"{'★' * n}{'☆' * (3 - n)}: {_linea(sub)}")
+    if antes:
+        texto += ["", f"Para comparar (vuelta 100%): {_linea(antes)}"]
     texto += ["", "1 R = lo que arriesgas en cada operación. Si la media no es claramente mayor "
                   "que 0, no uses dinero real. El pasado no garantiza nada."]
     return "\n".join(texto)

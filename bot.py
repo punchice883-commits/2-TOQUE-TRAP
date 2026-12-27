@@ -1,24 +1,45 @@
-"""Escáner de futuros perpetuos de BingX con avisos a Telegram. No abre operaciones."""
+"""Escáner de futuros perpetuos de BingX con avisos a Telegram.
+
+Por defecto solo avisa. Con OPERAR=demo o OPERAR=real también abre las operaciones.
+"""
 import asyncio
 import html
 import logging
 import os
 import statistics
 import time
+from dataclasses import replace
 
 import aiohttp
 
 from backtest import resumen, simular
 from estrategia import Config, analizar_retoque, analizar_trampa
+from operador import PAUSAN, Operador
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("bot")
+
+def cargar_env():
+    """En tu ordenador las variables pueden ir en un archivo .env junto al bot."""
+    ruta = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+    if not os.path.exists(ruta):
+        return
+    with open(ruta, encoding="utf-8-sig") as f:
+        for linea in f:
+            nombre, hay, valor = linea.strip().partition("=")
+            if hay and not nombre.startswith("#"):
+                os.environ.setdefault(nombre.strip(), valor.strip().strip("\"'"))
+
+
+cargar_env()
 
 MINUTOS = {"1m": 1, "3m": 3, "5m": 5, "15m": 15, "30m": 30, "1h": 60, "2h": 120, "4h": 240}
 
 
 def env(nombre, defecto, tipo=float):
     valor = os.getenv(nombre, "").strip()
+    if tipo is float:
+        valor = valor.replace(",", ".")  # permite escribir 0,5
     return tipo(valor) if valor else defecto
 
 
@@ -41,12 +62,12 @@ EN_VIVO = ESTRATEGIA != "trampa" and MODO == "toque"
 
 BACKTEST = si("BACKTEST")
 BACKTEST_MONEDAS = env("BACKTEST_MONEDAS", 40, int)
-BACKTEST_PAGINAS = env("BACKTEST_PAGINAS", 3, int)
+BACKTEST_PAGINAS = env("BACKTEST_PAGINAS", 5, int)
 COMISION = env("COMISION_PCT", 0.05)
 
-MARGEN = env("MARGEN_USDT", 20.0)                  # lo que metes en cada operación
-APALANCAMIENTO = env("APALANCAMIENTO", 2.0)
-MMR = env("MARGEN_MANTENIMIENTO_PCT", 1.0) / 100   # para estimar la liquidación
+OPERAR = env("OPERAR", "no", str).lower()  # no | demo | real
+API_KEY = os.getenv("BINGX_API_KEY", "").strip()
+SECRET_KEY = os.getenv("BINGX_SECRET_KEY", "").strip()
 
 CFG = Config(
     ema_len=env("EMA_LEN", 55, int),
@@ -54,6 +75,7 @@ CFG = Config(
     min_rb=env("MIN_RB", 1.0),
     confirmar=MODO == "confirmado",
     velas_confirmacion=env("VELAS_CONFIRMACION", 5, int),
+    vuelta_min=env("VUELTA_MINIMA", 1.0),
     max_velas_patron=env("MAX_VELAS_PATRON", 150, int),
     stop_atr_retoque=env("STOP_ATR_RETOQUE", 1.0),
     vol_pico=env("VOLUMEN_PICO", 2.0),
@@ -135,7 +157,7 @@ def cerradas(k):
 async def historial(s, simbolo):
     todas, hasta = {}, None
     for _ in range(BACKTEST_PAGINAS):
-        nuevas = {k["time"]: k for k in await velas(s, simbolo, 1440, hasta) if k["time"] not in todas}
+        nuevas = {k["time"]: k for k in await velas(s, simbolo, 1000, hasta) if k["time"] not in todas}
         if not nuevas:
             break
         todas.update(nuevas)
@@ -164,30 +186,6 @@ def precio(x):
     return f"{x:.10f}".rstrip("0").rstrip(".") if x < 1 else f"{x:.6g}" if x < 1000 else f"{x:.2f}"
 
 
-def cuentas(x):
-    """USDT que ganas o pierdes con margen aislado, comisiones incluidas."""
-    d = 1 if x["lado"] == "LONG" else -1
-    entrada, stop, f = x["entrada"], x["stop"], COMISION / 100
-    posicion = MARGEN * APALANCAMIENTO
-
-    def neto(salida):
-        return posicion * (d * (salida - entrada) / entrada - f * (1 + salida / entrada))
-
-    # fórmula de liquidación de BingX para margen aislado
-    liq = entrada * (1 - d / APALANCAMIENTO) / (1 - d * (MMR + f))
-    lineas = [f"💰 Con {MARGEN:g} USDT a {APALANCAMIENTO:g}x (posición {posicion:g} USDT, margen aislado)"]
-    if d * (liq - stop) >= 0:
-        lineas.append(f"⚠️ Te liquidan antes del stop: perderías los {MARGEN:g} USDT. "
-                      "Baja el apalancamiento.")
-    else:
-        lineas.append(f"Si salta el stop: {neto(stop):+.2f} USDT")
-    lineas.append(f"Si llega al objetivo: {neto(x['objetivo']):+.2f} USDT")
-    distancia = d * (entrada - liq) / entrada
-    if liq > 0 and distancia > 0:
-        lineas.append(f"Liquidación aprox.: <code>{precio(liq)}</code> ({distancia:.1%} en contra)")
-    return "\n".join(lineas)
-
-
 def mensaje_retoque(simbolo, x):
     icono = "🟢 LONG" if x["lado"] == "LONG" else "🔴 SHORT"
     linea = "verde (abajo)" if x["lado"] == "LONG" else "roja (arriba)"
@@ -202,8 +200,7 @@ def mensaje_retoque(simbolo, x):
             f"Línea tocada: <code>{precio(x['banda'])}</code>\n"
             f"Stop: <code>{precio(x['stop'])}</code>\n"
             f"Objetivo (línea media): <code>{precio(x['objetivo'])}</code>\n"
-            f"Beneficio/riesgo sin comisiones: {x['rb']:.1f}\n\n"
-            f"{cuentas(x)}\n\n"
+            f"Beneficio/riesgo: {x['rb']:.1f}\n\n"
             f"Calidad {'★' * x['calidad']}{'☆' * (3 - x['calidad'])}\n"
             f"{marca(x['divergencia'])} Divergencia RSI ({x['rsi1']:.0f} → {x['rsi2']:.0f})\n"
             f"{marca(x['media_favor'])} Línea media sin tendencia en contra\n"
@@ -218,8 +215,7 @@ def mensaje_trampa(simbolo, x):
             f"Stop: <code>{precio(x['stop'])}</code>\n"
             f"Objetivo (base): <code>{precio(x['objetivo'])}</code>\n\n"
             f"Desviación: {x['desviacion']:.1f} ATR · RSI: {x['rsi']:.0f}\n"
-            f"Volumen: {x['vol_x']:.1f}x · B/R: {x['rb']:.1f}\n\n"
-            f"{cuentas(x)}")
+            f"Volumen: {x['vol_x']:.1f}x · B/R: {x['rb']:.1f}")
 
 
 async def informe(s):
@@ -227,22 +223,26 @@ async def informe(s):
     tickers = await pedir(s, "/openApi/swap/v2/quote/ticker")
     volumen = {t["symbol"]: float(t.get("quoteVolume") or 0) for t in tickers}
     lista = sorted(await simbolos(s), key=lambda x: volumen.get(x, 0), reverse=True)[:BACKTEST_MONEDAS]
-    ops, dias = [], []
+    ops, antes, dias = [], [], []
+    regla_media = replace(CFG, vuelta_min=1.0)  # para comparar con la vuelta completa
     for simbolo in lista:
         try:
             k = await historial(s, simbolo)
             if len(k) > 1:
                 ops += simular(k, CFG, COMISION)
+                if CFG.vuelta_min < 1:
+                    antes += simular(k, regla_media, COMISION)
                 dias.append((k[-1]["time"] - k[0]["time"]) / 86_400_000)
         except Exception as e:
             log.warning("Prueba histórica %s: %s", simbolo, e)
     if dias:
-        texto = resumen(ops, len(dias), statistics.median(dias), TF, COMISION)
+        texto = resumen(ops, len(dias), statistics.median(dias), TF, COMISION,
+                        CFG.vuelta_min, antes)
         log.info(texto)
         await telegram(s, texto)
 
 
-async def ciclo(s, enviadas):
+async def ciclo(s, enviadas, operador=None):
     inicio = time.time()
     lista = await simbolos(s)
     dur = MINUTOS[TF] * 60_000
@@ -257,23 +257,27 @@ async def ciclo(s, enviadas):
                 if not k or time.time() * 1000 - k[-1]["time"] > 3 * dur:
                     return
                 senales = []
+                usadas = cerradas(k) if CFG.confirmar else k
                 if ESTRATEGIA != "trampa":
                     # al toque se mira la vela en formación y la anterior; si no, solo cerradas
-                    x = analizar_retoque(cerradas(k), CFG) if CFG.confirmar else analizar_retoque(k, CFG, 2)
-                    senales.append(("retoque", x))
+                    senales.append(("retoque", analizar_retoque(usadas, CFG, 1 if CFG.confirmar else 2)))
                 if ESTRATEGIA != "retoque":
                     senales.append(("trampa", analizar_trampa(cerradas(k), CFG)))
                 for tipo, x in senales:
                     if x and enviadas.get((simbolo, tipo, x["lado"])) != x["time"]:
-                        halladas.append((simbolo, tipo, x))
+                        # se opera al detectar la señal, sin esperar a acabar la vuelta
+                        nota = await operador.abrir(simbolo, x, usadas) if operador else None
+                        halladas.append((simbolo, tipo, x, nota))
             except Exception as e:
                 errores.append(f"{simbolo}: {e}")
 
     await asyncio.gather(*(revisar(x) for x in lista))
     # primero las de más estrellas y mejor beneficio/riesgo
     halladas.sort(key=lambda p: (p[2].get("calidad", 0), p[2]["rb"]), reverse=True)
-    for simbolo, tipo, x in halladas[:MAX_SENALES]:
+    for simbolo, tipo, x, nota in halladas[:MAX_SENALES]:
         texto = mensaje_retoque(simbolo, x) if tipo == "retoque" else mensaje_trampa(simbolo, x)
+        if nota:
+            texto += f"\n\n{nota}"
         if await telegram(s, texto):
             enviadas[(simbolo, tipo, x["lado"])] = x["time"]
         await asyncio.sleep(1.1)
@@ -287,6 +291,30 @@ async def ciclo(s, enviadas):
         log.warning("El escaneo tarda más que una vela: sube TIMEFRAME o MIN_VOLUMEN_24H_USDT")
 
 
+async def crear_operador(s):
+    """Operador listo para abrir órdenes, o None si no se puede (el bot sigue solo con avisos)."""
+    try:
+        if not API_KEY or not SECRET_KEY:
+            raise ValueError("faltan BINGX_API_KEY y BINGX_SECRET_KEY")
+        operador = Operador(
+            s, OPERAR, API_KEY, SECRET_KEY, lambda texto: telegram(s, texto),
+            riesgo=env("RIESGO_USDT", 1.0),
+            apalancamiento=env("APALANCAMIENTO", 2, int),
+            max_posiciones=env("MAX_POSICIONES", 3, int),
+            perdida_max_dia=env("PERDIDA_MAX_DIA_USDT", 5.0),
+            max_valor=env("MAX_VALOR_USDT", 100.0),
+            volumen_min=env("MIN_VOLUMEN_OPERAR_USDT", 1_000_000.0),
+            min_rb=CFG.min_rb)
+        await telegram(s, await operador.preparar())
+        return operador
+    except Exception as e:
+        log.exception("No se pudo activar la operativa")
+        motivo = PAUSAN.get(getattr(e, "codigo", None), str(e))
+        await telegram(s, f"⚠️ No puedo activar la operativa: {html.escape(motivo)}\n"
+                          "Sigo solo con avisos. Reinicia el servicio para reintentar.")
+        return None
+
+
 async def main():
     if not TOKEN or not CHAT_ID:
         raise SystemExit("Faltan TELEGRAM_BOT_TOKEN y TELEGRAM_CHAT_ID")
@@ -296,12 +324,17 @@ async def main():
         raise SystemExit("ESTRATEGIA debe ser retoque, trampa o ambas")
     if MODO not in ("toque", "confirmado"):
         raise SystemExit("MODO debe ser toque o confirmado")
-    if MARGEN <= 0 or APALANCAMIENTO < 1:
-        raise SystemExit("MARGEN_USDT debe ser mayor que 0 y APALANCAMIENTO al menos 1")
+    if not 0 < CFG.vuelta_min <= 1:
+        raise SystemExit("VUELTA_MINIMA debe estar entre 0 y 1 (0.4 = 40 %)")
+    if OPERAR not in ("no", "demo", "real"):
+        raise SystemExit("OPERAR debe ser no, demo o real")
     enviadas = {}
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20)) as s:
         await telegram(s, f"🤖 Bot activo · {TF} · señal: {ESTRATEGIA} · modo: {MODO} · "
-                          f"banda {CFG.multiplicador:g} ATR · {MARGEN:g} USDT a {APALANCAMIENTO:g}x")
+                          f"banda {CFG.multiplicador:g} ATR · vuelta {CFG.vuelta_min:.0%} · operar: {OPERAR}")
+        operador = await crear_operador(s) if OPERAR != "no" else None
+        if operador:  # /estado /parar /seguir
+            escucha = asyncio.create_task(operador.escuchar(TOKEN, CHAT_ID))  # noqa: F841
         if BACKTEST and ESTRATEGIA != "trampa":
             try:
                 await informe(s)
@@ -310,7 +343,7 @@ async def main():
         while True:
             inicio = time.time()
             try:
-                await ciclo(s, enviadas)
+                await ciclo(s, enviadas, operador)
             except Exception:
                 log.exception("Fallo en el ciclo")
             if EN_VIVO:  # escaneo continuo para avisar cerca del momento del toque
