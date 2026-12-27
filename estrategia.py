@@ -1,7 +1,6 @@
 """Señales sobre la envolvente EMA 55 ± 4 ATR.
 
-- retoque (principal): el precio toca la banda, vuelve hacia la línea media y toca otra vez la banda.
-  Cuánto tiene que volver se ajusta con vuelta_min.
+- retoque (principal): el precio toca la banda, vuelve a la línea media y toca otra vez la banda.
 - trampa: adaptada de "Reversal Trap Probability Bands" © BigBeluga, licencia CC BY-NC-SA 4.0
   (https://creativecommons.org/licenses/by-nc-sa/4.0/). Uso no comercial.
   Cambios: portado a Python, añadidos filtros (desviación, RSI, color de vela, volumen,
@@ -19,7 +18,6 @@ class Config:
     # retoque
     confirmar: bool = False          # False: avisa al tocar. True: espera vela a favor
     velas_confirmacion: int = 5
-    vuelta_min: float = 1.0          # rebote entre toques: 1 = hasta la línea media, 0.4 = 40 % del camino
     max_velas_patron: int = 150      # máximo de velas entre el 1er y el 2º toque
     stop_atr_retoque: float = 1.0    # stop más allá de la banda (x ATR 100)
     vol_pico: float = 2.0            # volumen vs media 20 para sumar una estrella
@@ -114,7 +112,7 @@ def retoques(velas, cfg: Config):
         for lado, d in (("LONG", 1), ("SHORT", -1)):
             banda = media - d * ancho
             toca = d * (banda - (l[i] if d == 1 else h[i])) >= 0
-            avance = d * ((h[i] if d == 1 else l[i]) - media)  # 0 = media, -ancho = banda
+            avance = d * ((h[i] if d == 1 else l[i]) - media)  # >= 0: llegó a la media
             uno = primero[lado]
 
             if toca:
@@ -129,7 +127,7 @@ def retoques(velas, cfg: Config):
                 primero[lado] = dict(i=i, rsi=rsi_ahora, media=media, volvio=False)
             elif avance >= ancho:  # llegó a la banda contraria: patrón roto
                 primero[lado] = pendiente[lado] = None
-            elif uno and avance >= (cfg.vuelta_min - 1) * ancho:
+            elif uno and avance >= 0:
                 uno["volvio"] = True
 
             if not pendiente[lado]:
