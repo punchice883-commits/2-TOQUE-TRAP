@@ -8,6 +8,7 @@ Bandas: EMA 55 ± 4 ATR (las de "Reversal Trap Probability Bands").
 
 - **LONG:** toca la línea verde de abajo → sube a la línea media → vuelve a tocar la verde.
 - **SHORT:** toca la línea roja de arriba → baja a la media → vuelve a tocar la roja.
+- Con `VUELTA_MINIMA` menor que 1 no hace falta llegar a la media: basta rebotar esa parte del camino.
 - Se anula si llega a la banda contraria o pasan más de 150 velas entre toques.
 - Stop: 1 ATR más allá de la banda. Objetivo: la línea media en el momento del aviso.
 - Estrellas (0 a 3): divergencia RSI, línea media sin tendencia en contra, pico de volumen.
@@ -27,11 +28,13 @@ Al arrancar, el bot prueba la señal en las 40 monedas con más volumen (unos 15
 y manda el resultado a Telegram. Supone que entras en la banda (o al cierre de la vela de
 confirmación), sales en el stop o el objetivo y pagas 0,05 % por lado. No incluye
 deslizamiento ni funding, y en el modo toque el aviso real llega algo después del toque.
+Si `VUELTA_MINIMA` es menor que 1, el informe añade el resultado con la vuelta completa para comparar.
 
 ## Ajustes
 | Quiero | Variable |
 |---|---|
 | Menos avisos y más filtrados | `CALIDAD_MIN=2` |
+| Que el 2º toque valga sin volver hasta la línea media | `VUELTA_MINIMA=0.4` (40 % del camino) |
 | Esperar una vela a favor antes de avisar | `MODO=confirmado` |
 | Que pesen menos las comisiones | `TIMEFRAME=15m` |
 | Solo monedas con volumen | `MIN_VOLUMEN_24H_USDT=2000000` |

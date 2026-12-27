@@ -5,6 +5,7 @@ import logging
 import os
 import statistics
 import time
+from dataclasses import replace
 
 import aiohttp
 
@@ -50,6 +51,7 @@ CFG = Config(
     min_rb=env("MIN_RB", 1.0),
     confirmar=MODO == "confirmado",
     velas_confirmacion=env("VELAS_CONFIRMACION", 5, int),
+    vuelta_min=float(env("VUELTA_MINIMA", "1", str).replace(",", ".")),
     max_velas_patron=env("MAX_VELAS_PATRON", 150, int),
     stop_atr_retoque=env("STOP_ATR_RETOQUE", 1.0),
     vol_pico=env("VOLUMEN_PICO", 2.0),
@@ -197,17 +199,21 @@ async def informe(s):
     tickers = await pedir(s, "/openApi/swap/v2/quote/ticker")
     volumen = {t["symbol"]: float(t.get("quoteVolume") or 0) for t in tickers}
     lista = sorted(await simbolos(s), key=lambda x: volumen.get(x, 0), reverse=True)[:BACKTEST_MONEDAS]
-    ops, dias = [], []
+    ops, antes, dias = [], [], []
+    regla_media = replace(CFG, vuelta_min=1.0)  # para comparar con la vuelta completa
     for simbolo in lista:
         try:
             k = await historial(s, simbolo)
             if len(k) > 1:
                 ops += simular(k, CFG, COMISION)
+                if CFG.vuelta_min < 1:
+                    antes += simular(k, regla_media, COMISION)
                 dias.append((k[-1]["time"] - k[0]["time"]) / 86_400_000)
         except Exception as e:
             log.warning("Prueba histórica %s: %s", simbolo, e)
     if dias:
-        texto = resumen(ops, len(dias), statistics.median(dias), TF, COMISION)
+        texto = resumen(ops, len(dias), statistics.median(dias), TF, COMISION,
+                        CFG.vuelta_min, antes)
         log.info(texto)
         await telegram(s, texto)
 
@@ -266,10 +272,12 @@ async def main():
         raise SystemExit("ESTRATEGIA debe ser retoque, trampa o ambas")
     if MODO not in ("toque", "confirmado"):
         raise SystemExit("MODO debe ser toque o confirmado")
+    if not 0 < CFG.vuelta_min <= 1:
+        raise SystemExit("VUELTA_MINIMA debe estar entre 0 y 1 (0.4 = 40 %)")
     enviadas = {}
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20)) as s:
         await telegram(s, f"🤖 Bot activo · {TF} · señal: {ESTRATEGIA} · modo: {MODO} · "
-                          f"banda {CFG.multiplicador:g} ATR")
+                          f"banda {CFG.multiplicador:g} ATR · vuelta {CFG.vuelta_min:.0%}")
         if BACKTEST and ESTRATEGIA != "trampa":
             try:
                 await informe(s)
